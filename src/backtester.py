@@ -2,6 +2,8 @@ import numpy as np
 import pandas as pd
 from src.logger import setup_logger
 from src.risk_manager import BROKER_CONFIGS
+from src.engine_hmm import CANONICAL_REGIME_ID, REGIME_TREND, REGIME_MR, REGIME_SHOCK, STATE_NAMES
+from src.trade_lifecycle import config_for_tf
 
 logger = setup_logger(__name__)
 
@@ -17,15 +19,51 @@ ANNUALIZATION_FACTOR = ANNUALIZATION_FACTORS["H1"]   # default
 #     keeping the bulk of mean-reversion opportunities.  The previous 7.0×
 #     threshold matched avg_efficiency 4-6× seen in most trials, blocking
 #     the majority of valid M5 signals and starving the Activity Bonus.
-# H1/M15/default: 1.25× — standard threshold that blocks only the most
-#     illiquid bars while leaving the majority of trend sessions open.
-TF_MIN_EFFICIENCY = {"M5": 4.5}
+# H1: 1.25× — standard minimum (trend sessions rarely blocked)
+# M15: 2.50× — tighter: rejects noisy/choppy M15 spreads
+# M5:  3.50× — strictest: M5 needs wide ATR relative to spread cost
+TF_MIN_EFFICIENCY = {"H1": 1.25, "M15": 2.50, "M5": 3.50}
 
 RISK_PER_TRADE = 0.01
-PROB_THRESHOLD = 0.65
-BULL_STATE     = 0     # HMM Bull regime
-BEAR_STATE     = 1     # HMM Bear regime
-CHOP_STATE     = 2     # HMM Chop regime (no signals)
+
+# ── Canonical HMM state integer IDs (sourced from engine_hmm) ──────────────────
+# TREND_STATE = 0, MR_STATE = 1, SHOCK_STATE = 2
+# These replace the old BULL_STATE/BEAR_STATE/CHOP_STATE constants.
+TREND_STATE = CANONICAL_REGIME_ID[REGIME_TREND]   # 0
+MR_STATE    = CANONICAL_REGIME_ID[REGIME_MR]       # 1
+SHOCK_STATE = CANONICAL_REGIME_ID[REGIME_SHOCK]    # 2
+
+# Legacy aliases kept to avoid breaking old notebooks/reports
+BULL_STATE  = TREND_STATE
+BEAR_STATE  = MR_STATE     # note: semantics changed — MR, not directional bear
+CHOP_STATE  = SHOCK_STATE
+
+# ── Live Execution Configs ───────────────────────────────────────────────────
+# ATR_TRAIL_CONFIG is kept as a legacy read-only dict for notebooks/reports.
+# New code must use config_for_tf(tf) from src.trade_lifecycle instead.
+MAX_HOLD_BARS = 12
+
+ATR_TRAIL_CONFIG: dict = {
+    "H1":  {"activation_pnl": 1.50, "trail_mult": 2.5, "partial_close": True},
+    "M15": {"activation_pnl": 1.50, "trail_mult": 1.5, "partial_close": True},
+    "M5":  {"activation_pnl": 1.00, "trail_mult": 1.5, "partial_close": False,
+            "scalp_target": 4.00},
+}
+
+TP_SL_CONFIG: dict = {
+    "H1":  {
+        "trend": {"tp1_mult": 1.5, "tp2_mult": 3.0,  "sl_mult": 2.0},
+        "chop":  {"tp1_mult": 1.0, "tp2_mult": None,  "sl_mult": 1.4},
+    },
+    "M15": {
+        "trend": {"tp1_mult": 1.2, "tp2_mult": 2.5,  "sl_mult": 2.0},
+        "chop":  {"tp1_mult": 0.8, "tp2_mult": None,  "sl_mult": 1.4},
+    },
+    "M5":  {
+        "trend": {"tp1_mult": 0.8, "tp2_mult": 1.5,  "sl_mult": 1.5},
+        "chop":  {"tp1_mult": 0.5, "tp2_mult": None,  "sl_mult": 1.05},
+    },
+}
 
 
 def format_payout(total_return: float, account_size: float, broker: str) -> str:
@@ -91,6 +129,37 @@ def compute_position_sizes(
     stop_distance = np.where(stop_distance > 0, stop_distance, 1e-8)
     sizes = (risk_per_trade / stop_distance) * signals * pos_per_trade
     return sizes
+
+
+def compute_signals(
+    df: "pd.DataFrame",
+    probabilities: np.ndarray,
+    hmm_states: np.ndarray,
+    tf: str = "H1",
+    broker: str = "standard",
+    account_size: float = 15.0,
+    hmm_transmat=None,
+    **_kwargs,  # absorb legacy zscore/regime_stats/threshold arguments
+) -> np.ndarray:
+    """Return the +1/0/-1 signal array from the SignalEngine bar loop.
+
+    Thin public wrapper around ``_run_bar_loop`` for use by visualizer and
+    audit tools.  All deprecated Z-score / regime-stats arguments are silently
+    ignored via ``**_kwargs``.
+    """
+    closes = df["Close"].values
+    highs  = df["High"].values if "High" in df.columns else closes
+    lows   = df["Low"].values  if "Low"  in df.columns else closes
+    _tr = np.maximum(highs - lows,
+          np.maximum(np.abs(highs - np.roll(closes, 1)),
+                     np.abs(lows  - np.roll(closes, 1))))
+    raw_atr_arr = pd.Series(_tr).rolling(14, min_periods=1).mean().bfill().values
+    signals, *_ = _run_bar_loop(
+        df, probabilities, hmm_states, hmm_transmat,
+        tf=tf, broker=broker, account_size=account_size,
+        raw_atr_arr=raw_atr_arr,
+    )
+    return signals
 
 
 def compute_trade_costs(signals: np.ndarray, broker: str = "standard") -> np.ndarray:
@@ -293,21 +362,24 @@ def _mr_attribution(
     hmm_states: np.ndarray,
     strategy_returns: np.ndarray,
 ) -> dict:
-    """Compute MR trade statistics separately from trend trades.
+    """Compute MR trade leak statistics.
 
-    Classifies each trade entry as 'trend' (HMM state < 2) or 'mr' (state >= 2),
-    then computes count, win rate, and total log-return for MR trades.
+    With the new TREND/MR/SHOCK taxonomy, MEAN_REVERSION (state 1) is a
+    strict no-trade regime.  This function counts any trades that leaked
+    through while in MR state — the count MUST be 0 in a valid strategy.
 
-    Returns dict with keys: mr_trades, mr_win_rate, mr_pnl.
+    Returns dict with keys: mr_trades (should be 0), mr_win_rate, mr_pnl,
+    mr_leak_count (same as mr_trades \u2014 for clarity in validator output).
     """
     prev_s   = np.concatenate([[0], signals[:-1]])
     is_entry = (signals != 0) & (signals != prev_s)
     if not is_entry.any():
-        return {"mr_trades": 0, "mr_win_rate": 0.0, "mr_pnl": 0.0}
+        return {"mr_trades": 0, "mr_win_rate": 0.0, "mr_pnl": 0.0, "mr_leak_count": 0}
 
-    trade_idx    = np.cumsum(is_entry)
-    entry_is_mr  = {int(trade_idx[i]): bool(hmm_states[i] >= CHOP_STATE)
-                    for i in np.where(is_entry)[0]}
+    trade_idx   = np.cumsum(is_entry)
+    # Identify trades that entered while in MR state
+    entry_is_mr = {int(trade_idx[i]): bool(hmm_states[i] == MR_STATE)
+                   for i in np.where(is_entry)[0]}
 
     in_trade  = signals != 0
     mr_pnls: list[float] = []
@@ -319,10 +391,42 @@ def _mr_attribution(
 
     n = len(mr_pnls)
     return {
-        "mr_trades":   n,
-        "mr_win_rate": float(sum(1 for r in mr_pnls if r > 0) / n) if n else 0.0,
-        "mr_pnl":      float(sum(mr_pnls)),
+        "mr_trades":    n,
+        "mr_win_rate":  float(sum(1 for r in mr_pnls if r > 0) / n) if n else 0.0,
+        "mr_pnl":       float(sum(mr_pnls)),
+        "mr_leak_count": n,
     }
+
+
+def _regime_occupancy(states: np.ndarray) -> dict:
+    states_arr = np.asarray(states)
+    n = int(len(states_arr))
+    if n == 0:
+        return {STATE_NAMES[i]: 0.0 for i in sorted(STATE_NAMES)}
+
+    out: dict[str, float] = {}
+    for sid, label in sorted(STATE_NAMES.items()):
+        out[label] = float(np.mean(states_arr == sid)) * 100.0
+    return out
+
+
+def _trade_distribution(signals: np.ndarray, states: np.ndarray) -> dict:
+    sig = np.asarray(signals)
+    st = np.asarray(states)
+    n = int(min(len(sig), len(st)))
+    out = {STATE_NAMES[i]: 0 for i in sorted(STATE_NAMES)}
+    if n == 0:
+        return out
+
+    sig = sig[:n]
+    st = st[:n]
+    prev_s = np.concatenate([[0], sig[:-1]])
+    is_entry = (sig != 0) & (sig != prev_s)
+    for idx in np.where(is_entry)[0]:
+        sid = int(st[idx])
+        label = STATE_NAMES.get(sid, f"state_{sid}")
+        out[label] = int(out.get(label, 0) + 1)
+    return out
 
 
 def _compute_bb_positions(close: np.ndarray, window: int = 20) -> np.ndarray:
@@ -336,21 +440,21 @@ def _compute_bb_positions(close: np.ndarray, window: int = 20) -> np.ndarray:
 
 
 def _run_bar_loop(
-    df_aligned: "pd.DataFrame",
+    df_aligned: pd.DataFrame,
     probabilities: np.ndarray,
     states: np.ndarray,
     hmm_transmat,
     tf: str,
     broker: str,
     account_size: float,
-    split_idx,
-    return_trades: bool,
+    split_idx=None,
+    return_trades: bool = False,
     test_mask=None,
+    raw_atr_arr=None,
+    z_cutoff_bull: float | None = None,
+    z_cutoff_bear: float | None = None,
+    entry_probability_threshold: float | None = None,
 ) -> tuple:
-    """Bar-by-bar SignalEngine loop — replaces vectorised signal generation.
-
-    Returns: (signals, strategy_returns, gross_returns, costs_arr, sizes_arr, trades)
-    """
     from src.signal_engine import SignalEngine
 
     n = len(df_aligned)
@@ -363,105 +467,313 @@ def _run_bar_loop(
     sizes_arr        = np.zeros(n, dtype=np.float64)
     trades           = [] if return_trades else None
 
-    # Close prices for BB position calculation (case-insensitive column lookup)
-    close_col = next(
-        (c for c in ("Close", "close") if c in df_aligned.columns), None
-    )
-    close = df_aligned[close_col].values if close_col else None
-    bb_pos = _compute_bb_positions(close, window=20) if close is not None else np.full(n, 0.5)
-
-    gmm_col = (
-        df_aligned["gmm_vol_cluster"].values
-        if "gmm_vol_cluster" in df_aligned.columns
-        else np.zeros(n, dtype=int)
-    )
-
+    # ── Core price arrays ─────────────────────────────────────────────────────
+    closes      = df_aligned["Close"].values
+    highs       = df_aligned["High"].values if "High" in df_aligned.columns else closes
+    lows        = df_aligned["Low"].values  if "Low"  in df_aligned.columns else closes
     log_returns = df_aligned["log_return"].values
-    atr_norm    = df_aligned["atr_normalized"].values
+
+    # ── Signal engine auxiliary arrays ────────────────────────────────────────
+    vix_zscore_arr = (df_aligned["synth_vix_zscore"].values
+                      if "synth_vix_zscore" in df_aligned.columns
+                      else np.zeros(n, dtype=np.float64))
+    atr_band_arr   = (df_aligned["atr_band_position"].values
+                      if "atr_band_position" in df_aligned.columns
+                      else np.full(n, 0.5, dtype=np.float64))
+    # Phase 3 specialization features — present after add_specialized_features;
+    # fall back to None when absent (row_ctx will use neutral defaults via .get()).
+    _regime_dur_arr = (df_aligned["regime_duration"].values
+                       if "regime_duration" in df_aligned.columns else None)
+    _atr_exp_arr    = (df_aligned["atr_expansion_ratio"].values
+                       if "atr_expansion_ratio" in df_aligned.columns else None)
+    _rv_ratio_arr   = (df_aligned["realized_vol_ratio"].values
+                       if "realized_vol_ratio" in df_aligned.columns else None)
+    _tf_cfg_bt = {
+        "tf": tf, "hmm_transmat": hmm_transmat,
+        "z_cutoff_bull": z_cutoff_bull,
+        "z_cutoff_bear": z_cutoff_bear,
+        "entry_probability_threshold": entry_probability_threshold,
+        "h1_entry_prob": entry_probability_threshold,
+    }
+
+    # ── Raw ATR fallback (if not pre-computed by caller) ─────────────────────
+    if raw_atr_arr is None:
+        _tr = np.maximum(highs - lows,
+               np.maximum(np.abs(highs - np.roll(closes, 1)),
+                          np.abs(lows  - np.roll(closes, 1))))
+        raw_atr_arr = pd.Series(_tr).rolling(14, min_periods=1).mean().bfill().values
 
     _broker_cfg = BROKER_CONFIGS.get(broker, BROKER_CONFIGS["standard"])
-    spread_cost = (
-        _broker_cfg.get("spread_frac", 0.0004)
-        + _broker_cfg.get("commission_frac", 0.0)
-    )
+    spread_cost = _broker_cfg.get("spread_frac", 0.0004) + _broker_cfg.get("commission_frac", 0.0)
 
-    in_trade     = False
-    direction    = 0
-    size_mult    = 1.0
-    cum_return   = 0.0
-    max_fav_pnl  = 0.0
+    # ── Per-TF configs ────────────────────────────────────────────────────────
+    _tf_up       = tf.upper()
+    prob_thresh  = 0.55    # legacy variable kept for any residual references
+    short_thresh = 0.45    # legacy variable kept for any residual references
+    _lc_cfg      = config_for_tf(tf)
+    _tp_sl_cfg   = TP_SL_CONFIG.get(_tf_up, TP_SL_CONFIG["H1"])
+
+    # ── Lifecycle event counters ──────────────────────────────────────────────
+    _lc_activation_events:       int   = 0
+    _lc_partial_close_events:    int   = 0
+    _lc_regime_forced_closes:    int   = 0
+    _lc_trail_update_events:     int   = 0
+    _lc_activation_pnl_sum:      float = 0.0
+    _lc_activation_pnl_count:    int   = 0
+
+    # ── Trade state ───────────────────────────────────────────────────────────
+    in_trade      = False
+    direction     = 0
+    size_mult     = 1.0
+    cum_return    = 0.0
+    max_fav_pnl   = 0.0
     bars_in_trade = 0
     trade_entry_i = 0
+    cooldown_bars = 0
+
+    # ── Live-mirror execution tracker ─────────────────────────────────────────
+    entry_price   = 0.0
+    entry_atr     = 0.0
+    current_sl    = 0.0
+    tp1_level     = 0.0
+    signal_type   = "trend"
+    guard_hit     = False   # 70 % profit guard fired → SL moved to entry+buffer
+    atr_activated = False   # ATR trail arm tripped
+    partial_done  = False   # half-close already executed
+
+    COOLDOWN_PERIOD = 3     # bars locked after any trade exit (all TFs)
 
     for i in range(n):
-        regime_info = engine.update_regime(int(states[i]), hmm_transmat)
-        _in_test = test_mask is None or bool(test_mask[i])
+        _in_test     = test_mask is None or bool(test_mask[i])
+        current_prob = float(probabilities[i])
+
+        # Cooldown always ticks down, even while in a trade (ensures the 3-bar
+        # gap is measured from the *close* of the exiting trade, not re-entry).
+        if cooldown_bars > 0:
+            cooldown_bars -= 1
 
         if in_trade:
             bars_in_trade += 1
-            bar_gross = direction * log_returns[i] * size_mult
+            bar_high  = float(highs[i])
+            bar_low   = float(lows[i])
+            bar_close = float(closes[i])
+
+            # ── 1. Intra-bar SL / TP hit check (Pessimistic Execution) ────────
+            # Pessimistic: if both would be hit, assume SL hit first (worst case).
+            # When a level is breached, record the exact SL/TP price so bar_gross
+            # reflects the actual fill rather than the close-to-close return.
+            hit_sl = hit_tp1 = False
+            exit_price = bar_close  # default — overridden when a level is breached
+
+            if direction == 1:
+                if bar_low <= current_sl:
+                    hit_sl     = True
+                    exit_price = current_sl
+                elif bar_high >= tp1_level:
+                    hit_tp1    = True
+                    exit_price = tp1_level
+            else:
+                if bar_high >= current_sl:
+                    hit_sl     = True
+                    exit_price = current_sl
+                elif bar_low <= tp1_level:
+                    hit_tp1    = True
+                    exit_price = tp1_level
+
+            # ── 2. Precise PnL accounting ─────────────────────────────────────
+            # When a SL/TP is hit use log(exit_price / prev_close) so the return
+            # segment stops at the actual fill price, not the bar close.
+            prev_close = float(closes[i - 1]) if i > 0 else float(closes[i])
+            if (hit_sl or hit_tp1) and prev_close > 0:
+                actual_return = np.log(exit_price / prev_close)
+                bar_gross = direction * actual_return * size_mult
+            else:
+                bar_gross = direction * log_returns[i] * size_mult
+
             gross_returns[i] = bar_gross
-            cum_return += direction * log_returns[i]
-            cur_pnl = cum_return * account_size
-            max_fav_pnl = max(max_fav_pnl, cur_pnl)
-            signals[i]  = direction
+            # Accumulate the raw directional log-return (un-sized) so cum_return
+            # tracks the true price move from entry regardless of partial closes.
+            cum_return += (bar_gross / size_mult) if size_mult > 0 else 0.0
+            floating_pnl_usd  = cum_return * account_size
+            max_fav_pnl  = max(max_fav_pnl, floating_pnl_usd)
+            signals[i]   = direction
             sizes_arr[i] = size_mult
 
-            # Force-close at test block boundary so no trade spans into training bars
+            # ── 3. 70 % Profit Guard ─────────────────────────────────────────
+            # Once price has covered 70 % of the TP1 distance, move SL to
+            # entry + 2× spread so the trade can't turn into a loss.
+            # Skip if an intra-bar exit already fired this bar.
+            if not guard_hit and not hit_tp1 and not hit_sl:
+                guard_dist = abs(tp1_level - entry_price) * 0.70
+                if direction == 1 and bar_high >= entry_price + guard_dist:
+                    current_sl = entry_price + spread_cost * 2
+                    guard_hit  = True
+                elif direction == -1 and bar_low <= entry_price - guard_dist:
+                    current_sl = entry_price - spread_cost * 2
+                    guard_hit  = True
+
+            # ── 4. ATR Trail Activation & Partial Close ───────────────────────
+            if not atr_activated and floating_pnl_usd >= _lc_cfg.activation_pnl_usd:
+                atr_activated = True
+                _lc_activation_events      += 1
+                _lc_activation_pnl_sum     += floating_pnl_usd
+                _lc_activation_pnl_count   += 1
+                if _lc_cfg.partial_close and not partial_done:
+                    size_mult    *= 0.50
+                    partial_done  = True
+                    _lc_partial_close_events += 1
+                    costs_arr[i] += spread_cost * size_mult   # cost of halving
+
+            # ── 5. Ratchet Trail SL ───────────────────────────────────────────
+            if atr_activated:
+                trail_dist = _lc_cfg.trail_mult * entry_atr
+                if direction == 1:
+                    new_sl = bar_close - trail_dist
+                    if new_sl > current_sl:
+                        current_sl = new_sl
+                        _lc_trail_update_events += 1
+                else:
+                    new_sl = bar_close + trail_dist
+                    if new_sl < current_sl:
+                        current_sl = new_sl
+                        _lc_trail_update_events += 1
+
+            # ── 6. End-of-bar exit checks ─────────────────────────────────────
+            hit_time_stop = bars_in_trade >= MAX_HOLD_BARS
+
+            # Policy exit decision via evaluate_bar (Phase 2).
+            # pos_ctx carries end-of-bar P&L so profit_erosion check is accurate.
+            _pos_ctx = {
+                "direction": direction, "cur_pnl": floating_pnl_usd,
+                "max_fav_pnl": max_fav_pnl, "bars_in_trade": bars_in_trade,
+            }
+            _row_ctx_exit = {
+                "hmm_state": int(states[i]), "prob": current_prob,
+                "synth_vix_zscore": float(vix_zscore_arr[i]),
+                "atr_band_position": float(atr_band_arr[i]),
+            }
+            _bar_decision  = engine.evaluate_bar(_row_ctx_exit, _pos_ctx, _tf_cfg_bt)
+            engine_exit    = _bar_decision.exit
+            _exit_reason   = _bar_decision.reason
+
+            _scalp_hit = (
+                _tf_up == "M5"
+                and _lc_cfg.scalp_target_usd is not None
+                and not _lc_cfg.partial_close
+                and floating_pnl_usd >= _lc_cfg.scalp_target_usd
+            )
+
             _force_exit = (
                 test_mask is not None
                 and (i + 1 >= n or not bool(test_mask[i + 1]))
             )
-            exit_now, _ = engine.should_exit(
-                regime_info, cur_pnl, max_fav_pnl, bars_in_trade
-            )
-            if exit_now or _force_exit:
-                costs_arr[i]        = spread_cost * size_mult
-                strategy_returns[i] = bar_gross - spread_cost * size_mult
+
+            exit_now = hit_sl or hit_tp1 or hit_time_stop or engine_exit or _scalp_hit or _force_exit
+
+            if exit_now:
+                costs_arr[i]        += spread_cost * size_mult
+                strategy_returns[i]  = bar_gross - spread_cost * size_mult
 
                 if return_trades:
                     _is_end = split_idx if split_idx is not None else n
                     if trade_entry_i < _is_end:
                         trades.append({
-                            "bar_idx":         trade_entry_i,
-                            "regime":          int(states[trade_entry_i]),
-                            "signal":          direction,
-                            "prob":            float(probabilities[trade_entry_i]),
-                            "volatility":      float(atr_norm[trade_entry_i]),
-                            "spread":          spread_cost,
-                            "gmm_vol_cluster": int(gmm_col[trade_entry_i]),
-                            "pnl":             cur_pnl,
+                            "bar_idx":     trade_entry_i,
+                            "regime":      int(states[trade_entry_i]),
+                            "signal":      direction,
+                            "prob":        float(probabilities[trade_entry_i]),
+                            "pnl":         floating_pnl_usd,
+                            "exit_reason": "SL"     if hit_sl        else
+                                           "TP"     if hit_tp1        else
+                                           "TIME"   if hit_time_stop  else
+                                           "SCALP"  if _scalp_hit     else
+                                           _exit_reason if engine_exit else "FORCE",
                         })
 
                 in_trade      = False
+                guard_hit     = False
+                atr_activated = False
+                partial_done  = False
+                cooldown_bars = COOLDOWN_PERIOD
                 engine.on_trade_closed()
-                cum_return    = 0.0
-                max_fav_pnl   = 0.0
-                bars_in_trade = 0
+                cum_return, max_fav_pnl, bars_in_trade = 0.0, 0.0, 0
+                floating_pnl_usd = 0.0
+                if _exit_reason == "regime_reversal":
+                    _lc_regime_forced_closes += 1
             else:
                 strategy_returns[i] = bar_gross
 
         else:
-            if _in_test:  # only enter trades during test periods (no-op in training bars)
-                bb_position = float(bb_pos[i]) if states[i] >= 2 else None
-                entry = engine.should_enter(
-                    regime_info,
-                    float(probabilities[i]),
-                    int(gmm_col[i]),
-                    bb_position,
-                )
-                if entry:
-                    direction  = 1 if entry["signal"] in ("BUY", "MR_BUY") else -1
-                    size_mult  = entry["size_multiplier"]
-                    in_trade   = True
-                    signals[i] = direction
-                    sizes_arr[i] = size_mult
+            if cooldown_bars == 0 and _in_test:
+                # evaluate_bar is the single policy entry point (Phase 2).
+                # It calls update_regime internally and applies should_apply_prob_gate
+                # correctly for each TF (H1 gates on prob; M15/M5 bypass).
+                _row_ctx_entry = {
+                    "hmm_state":         int(states[i]),
+                    "prob":              current_prob,
+                    "synth_vix_zscore":  float(vix_zscore_arr[i]),
+                    "atr_band_position": float(atr_band_arr[i]),
+                }
+                # Attach Phase 3 specialization features when available in df.
+                if _regime_dur_arr is not None:
+                    _row_ctx_entry["regime_duration"] = float(_regime_dur_arr[i])
+                if _atr_exp_arr is not None:
+                    _row_ctx_entry["atr_expansion_ratio"] = float(_atr_exp_arr[i])
+                if _rv_ratio_arr is not None:
+                    _row_ctx_entry["realized_vol_ratio"] = float(_rv_ratio_arr[i])
+
+                _bar_decision = engine.evaluate_bar(_row_ctx_entry, None, _tf_cfg_bt)
+
+                if _bar_decision.enter:
+                    # ── Spread Efficiency Guard ────────────────────────────────
+                    # Reject the signal if the bar's raw ATR cannot cover the
+                    # broker spread by the required multiple.  Mirrors the live
+                    # TF_MIN_EFFICIENCY check and prevents trading illiquid bars.
+                    _bar_atr = max(float(raw_atr_arr[i]), 1e-6)
+                    _min_eff = TF_MIN_EFFICIENCY.get(_tf_up, 1.25)
+                    if (_bar_atr / spread_cost) < _min_eff:
+                        continue
+
+                    direction     = _bar_decision.direction
+                    size_mult     = _bar_decision.position_size_multiplier
+                    in_trade      = True
+                    signals[i]    = direction
+                    sizes_arr[i]  = size_mult
                     trade_entry_i = i
+                    signal_type   = "shock" if _bar_decision.regime == REGIME_SHOCK else "trend"
+
+                    # ── Raw ATR-based SL/TP at entry ─────────────────────────
+                    entry_price = float(closes[i])
+                    entry_atr   = max(float(raw_atr_arr[i]), 1e-6)
+
+                    _regime_key = "chop" if _bar_decision.regime == REGIME_SHOCK else "trend"
+                    _sl_tp      = _tp_sl_cfg.get(_regime_key, _tp_sl_cfg["trend"])
+                    sl_dist     = _sl_tp["sl_mult"]  * entry_atr
+                    tp1_dist    = _sl_tp["tp1_mult"] * entry_atr
+
+                    if direction == 1:
+                        current_sl = entry_price - sl_dist
+                        tp1_level  = entry_price + tp1_dist
+                    else:
+                        current_sl = entry_price + sl_dist
+                        tp1_level  = entry_price - tp1_dist
+
                     engine.on_trade_entered(int(states[i]))
                     costs_arr[i]        = spread_cost * size_mult
                     strategy_returns[i] = -spread_cost * size_mult
 
-    return signals, strategy_returns, gross_returns, costs_arr, sizes_arr, trades
+    _lc_avg_activation_pnl = (
+        _lc_activation_pnl_sum / _lc_activation_pnl_count
+        if _lc_activation_pnl_count > 0 else 0.0
+    )
+    _lifecycle_events = {
+        "activation_events":        _lc_activation_events,
+        "partial_close_events":     _lc_partial_close_events,
+        "regime_shift_forced_closes": _lc_regime_forced_closes,
+        "trail_updates":            _lc_trail_update_events,
+        "avg_activation_pnl_usd":   round(_lc_avg_activation_pnl, 4),
+    }
+    return signals, strategy_returns, gross_returns, costs_arr, sizes_arr, trades, _lifecycle_events
 
 
 def vectorized_backtest(
@@ -475,11 +787,12 @@ def vectorized_backtest(
     prob_threshold: float = None,   # noqa: ARG001 — kept for backward compat
     short_threshold: float = None,  # noqa: ARG001 — kept for backward compat
     regime_stats: dict = None,      # noqa: ARG001 — kept for backward compat
-    evaluator_config: dict = None,  # noqa: ARG001 — kept for backward compat
+    evaluator_config: dict = None,  # Z_CUTOFF_BULL/Z_CUTOFF_BEAR passed to SignalEngine
     use_tiered: bool = False,       # noqa: ARG001 — kept for backward compat
     return_trades: bool = False,
     hmm_transmat=None,
     test_mask=None,
+    noise_std: float = 0.0,
 ):
     """Bar-by-bar backtest using SignalEngine for entry/exit decisions.
 
@@ -491,24 +804,70 @@ def vectorized_backtest(
         account_size: Account balance in USD.
         broker: Broker profile key from ``BROKER_CONFIGS``.
         tf: Timeframe string used for correct annualization ("H1", "M15", "M5").
-        prob_threshold/short_threshold/regime_stats/evaluator_config/use_tiered:
+        prob_threshold/short_threshold/regime_stats/use_tiered:
             Retained for backward compatibility — ignored by the SignalEngine path.
+        evaluator_config: optional dict with Z_CUTOFF_BULL / Z_CUTOFF_BEAR keys;
+            when present, these override SignalEngine’s MIN_TREND_ZSCORE for the
+            entire backtest run (used by sensitivity Z-sweep).
         return_trades: When True, add ``'trades_df'`` to the result.
         hmm_transmat: HMM transition matrix — passed to SignalEngine for
                       persistence-collapse exit detection.
     """
-    _ = (prob_threshold, short_threshold, regime_stats, evaluator_config, use_tiered)
+    _ = (prob_threshold, short_threshold, regime_stats, use_tiered)
+    # Extract optional Z overrides from evaluator_config for sensitivity sweeps.
+    z_bull = evaluator_config.get("Z_CUTOFF_BULL") if evaluator_config else None
+    z_bear = evaluator_config.get("Z_CUTOFF_BEAR") if evaluator_config else None
+    ep_thr = None
+    if evaluator_config:
+        ep_thr = evaluator_config.get("entry_probability_threshold", evaluator_config.get("h1_entry_prob"))
     atr_norm    = df["atr_normalized"].values
+    n           = len(df)
+
+    # ── RAW ATR CALCULATION (CRITICAL FIX) ───────────────────────────────────
+    # Using standard-scaled atr_normalized for SL/TP distances causes negative
+    # distances when volatility is below mean, instantly inverting stops.
+    # Always recompute from True Range using raw price columns.
+    closes = df["Close"].values
+    highs  = df["High"].values if "High" in df.columns else closes
+    lows   = df["Low"].values  if "Low"  in df.columns else closes
+
+    # ── MONTE CARLO: Price Perturbation ──────────────────────────────────────
+    # Simulates execution slippage and varying broker data feeds.
+    # noise_std=0.0002 alters prices by ~2 pips — passes through to _run_bar_loop
+    # via a lightweight df copy so raw_atr_arr is also recomputed consistently.
+    if noise_std > 0.0:
+        rng     = np.random.default_rng()           # seedless — true randomness per run
+        c_noise = rng.normal(1.0, noise_std, size=n)
+        h_noise = rng.normal(1.0, noise_std, size=n)
+        l_noise = rng.normal(1.0, noise_std, size=n)
+
+        closes  = closes * c_noise
+        highs   = highs  * h_noise
+        lows    = lows   * l_noise
+
+        # Enforce OHLC sanity after perturbation
+        highs = np.maximum(highs, np.maximum(closes, lows))
+        lows  = np.minimum(lows,  np.minimum(closes, highs))
+
+        # Propagate perturbed prices into a df copy that _run_bar_loop will read
+        df = df.copy()
+        df["Close"] = closes
+        df["High"]  = highs
+        df["Low"]   = lows
+
+    _tr    = np.maximum(highs - lows,
+             np.maximum(np.abs(highs - np.roll(closes, 1)),
+                        np.abs(lows  - np.roll(closes, 1))))
+    raw_atr_arr = pd.Series(_tr).rolling(14, min_periods=1).mean().bfill().values
 
     # ── Signal generation via bar-by-bar SignalEngine ─────────────────────────
-    # prob_threshold / short_threshold / regime_stats / evaluator_config /
-    # use_tiered are retained in the signature for backward compatibility with
-    # existing callers (cmd_report, validator) but are no longer used.
-    signals, strategy_returns, gross_returns, costs, sizes, _trades = _run_bar_loop(
+    signals, strategy_returns, gross_returns, costs, sizes, _trades, _lc_events = _run_bar_loop(
         df, probabilities, hmm_states, hmm_transmat,
         tf=tf, broker=broker, account_size=account_size,
         split_idx=split_idx, return_trades=return_trades,
-        test_mask=test_mask,
+        test_mask=test_mask, raw_atr_arr=raw_atr_arr,
+        z_cutoff_bull=z_bull, z_cutoff_bear=z_bear,
+        entry_probability_threshold=ep_thr,
     )
 
     _spread_frac = BROKER_CONFIGS.get(broker, BROKER_CONFIGS["standard"]).get("spread_frac", 0.0004)
@@ -527,8 +886,12 @@ def vectorized_backtest(
         "tf":            tf,
         "pos_per_trade": 1,
     })
+    # Lifecycle parity telemetry (activation, partial-close, trail, regime-shift counters)
+    result.update(_lc_events)
     # Full-period MR attribution
     result.update(_mr_attribution(signals, hmm_states, strategy_returns))
+    result["regime_occupancy"] = _regime_occupancy(hmm_states)
+    result["trade_distribution"] = _trade_distribution(signals, hmm_states)
 
     if split_idx is not None and 0 < split_idx < len(strategy_returns) and test_mask is None:
         is_m  = _compute_metrics(strategy_returns[:split_idx], signals[:split_idx], tf)

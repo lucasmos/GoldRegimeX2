@@ -1,8 +1,6 @@
 """Automatic weekly data updater — appends fresh MT5 bars to the raw CSV files.
 
-Runs every Sunday during a live/demo session.  After a successful update,
-``TCNMaintenanceScheduler`` in ``tcn_maintenance.py`` detects the refresh and
-triggers automatic TCN fine-tuning.
+Runs every Sunday during a live/demo session.
 
 The MT5 terminal must already be running and logged in before
 ``WeeklyDataUpdater.update_all_timeframes()`` is called (same requirement as the
@@ -21,9 +19,10 @@ from src.logger import setup_logger
 logger = setup_logger(__name__)
 
 # Raw CSV file paths per timeframe (semicolon-delimited, same format as MT5 export)
+# Canonical paths — must match processor.TF_CONFIG["M15"]["raw_path"] exactly.
 _TF_RAW_FILES = {
     "H1":  Path("data/raw/XAU_1h_data.csv"),
-    "M15": Path("data/raw/XAU_m15_data.csv"),
+    "M15": Path("data/raw/XAU_15m_data.csv"),   # was XAU_m15_data.csv — unified with processor
     "M5":  Path("data/raw/XAU_5m_data.csv"),
 }
 

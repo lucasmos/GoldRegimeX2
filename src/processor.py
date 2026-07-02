@@ -57,6 +57,7 @@ CONTINUOUS_FEATURE_COLS = [
     "rsi_slope", "atr_normalized", "prev_log_return",
     "usdchf_log_return", "xagusd_log_return", "xtiusd_log_return",
     "us500_log_return", "usdjpy_log_return", "synth_vix_zscore",
+    "atr_band_position",
 ]
 
 
@@ -476,6 +477,60 @@ def compute_gmm_vol_cluster(
     return labels_out
 
 
+def compute_dynamic_atr_bands(df: pd.DataFrame, period: int = 20, multiplier: float = 2.0) -> pd.Series:
+    """Computes price position relative to dynamic ATR Keltner-style bands.
+
+    Returns a Series where 0.0 = at lower band, 1.0 = at upper band.
+    Values outside [0, 1] indicate price beyond the bands.
+    """
+    ma = df["Close"].rolling(window=period).mean()
+    # Denormalize ATR for standard price scaling
+    atr = df["atr_normalized"] * df["Close"]
+    band_width = atr * multiplier
+
+    # 0.0 = at lower band, 1.0 = at upper band
+    position = (df["Close"] - (ma - band_width)) / (2 * band_width)
+    return position.rename("atr_band_position")
+
+
+def add_specialized_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Add causal M15/M5 specialization features (Phase 3).
+
+    All features are computed with backward-looking windows only — no
+    lookahead leakage.  Returns a copy of *df* with new columns appended.
+
+    New columns:
+        atr_14               short-window ATR moving average (14 bars)
+        atr_100              long-window ATR moving average (100 bars)
+        atr_expansion_ratio  atr_14 / atr_100  (>1 = expanding volatility)
+        realized_vol_ratio   short realised vol (20) / long realised vol (100)
+        atr_slope            5-bar finite difference of atr_normalized
+        minutes_from_london_open  offset from 08:00 UTC
+        minutes_from_ny_open      offset from 13:30 UTC
+    """
+    out = df.copy()
+
+    out["atr_14"]  = out["atr_normalized"].rolling(14,  min_periods=14).mean()
+    out["atr_100"] = out["atr_normalized"].rolling(100, min_periods=100).mean()
+    out["atr_expansion_ratio"] = out["atr_14"] / out["atr_100"].replace(0, np.nan)
+
+    rv_short = out["log_return"].rolling(20,  min_periods=20).std()
+    rv_long  = out["log_return"].rolling(100, min_periods=100).std()
+    out["realized_vol_ratio"] = rv_short / rv_long.replace(0, np.nan)
+
+    out["atr_slope"] = out["atr_normalized"].diff(5)
+
+    # Session proximity features (UTC)
+    minutes = out.index.hour * 60 + out.index.minute
+    london_open = 8 * 60
+    ny_open     = 13 * 60 + 30
+    out["minutes_from_london_open"] = minutes - london_open
+    out["minutes_from_ny_open"]     = minutes - ny_open
+
+    out = out.replace([np.inf, -np.inf], np.nan)
+    return out
+
+
 def process_pipeline(
     obs_cov: float = None,
     trans_cov: float = None,
@@ -483,7 +538,6 @@ def process_pipeline(
     tf: str = "H1",
     save_models: bool = False,
     broker: str = "headway_cent",
-    lstm_model=None,
 ) -> pd.DataFrame:
     """Run the full feature-engineering pipeline for the given timeframe.
 
@@ -550,6 +604,8 @@ def process_pipeline(
     if _ext_cols:
         df[_ext_cols] = df[_ext_cols].bfill()
 
+    df["atr_band_position"] = compute_dynamic_atr_bands(df)
+
     # Drop only rows where core features are NaN.
     _core_cols = ["log_return", "kalman_return", "volatility", "rsi", "rsi_slope",
                   "atr_normalized", "gmm_vol_cluster"]
@@ -558,13 +614,38 @@ def process_pipeline(
     # ── Synthetic VIX (Williams VIX Fix) ────────────────────────────────────
     df["synth_vix_zscore"] = compute_synth_vix(df)
 
-    # ── Optional LSTM context features (lstm_ctx_0..3) ───────────────────────
-    # Only added when a trained LSTMContextModel is supplied.  If lstm_model is
-    # None the columns are absent and XGBoost trains without them (graceful
-    # degradation).  Run --mode train_lstm to produce the model file first.
-    if lstm_model is not None:
-        from src.engine_lstm import add_lstm_context
-        add_lstm_context(df, lstm_model)
+    # ── Cyclical time features ─────────────────────────────────────────────────
+    # Encode time-of-day as continuous cyclic variables bounded [-1, 1].
+    # Computed after all rolling indicators so NaN drops do not shift bar times.
+    # Picked up automatically by get_feature_cols() in engine_xgb via _EXTERNAL_ASSETS.
+    _hour_frac = df.index.hour + df.index.minute / 60.0
+    df["hour_sin"]   = np.sin(2 * np.pi * _hour_frac / 24)
+    df["hour_cos"]   = np.cos(2 * np.pi * _hour_frac / 24)
+    df["minute_sin"] = np.sin(2 * np.pi * df.index.minute / 60)
+    df["minute_cos"] = np.cos(2 * np.pi * df.index.minute / 60)
+
+    # Phase 3: M15/M5 specialization features (atr_expansion_ratio,
+    # realized_vol_ratio, atr_slope, minutes_from_london_open, etc.)
+    df = add_specialized_features(df)
+
+    # ── Time-of-Day Gating (Session Filter — H1 only) ───────────────────────
+    # H1: drop Asian-session bars (00:00-07:59 UTC and 18:00-23:59 UTC) after
+    # all rolling indicators are computed so their math remains intact.
+    # M5/M15: no session filter -- model learns intraday patterns via cyclical
+    # time features (hour_sin/cos, minute_sin/cos) instead.
+    if tf.upper() == "H1":
+        active_hours = df.index.hour.isin(range(8, 18))
+        df = df.loc[active_hours].copy()
+        logger.info(
+            "Session filter [%s]: %d rows retained after London/NY gating (08:00-17:59 UTC).",
+            tf, len(df),
+        )
+    else:
+        logger.info(
+            "Session filter [%s]: skipped -- full 24h data retained (%d rows); "
+            "time-of-day encoded via hour_sin/cos, minute_sin/cos.",
+            tf, len(df),
+        )
 
     logger.info(
         "Pipeline [%s] complete: %d rows, columns: %s",

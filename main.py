@@ -21,20 +21,27 @@ except ImportError:
 
 from src.logger import setup_logger, reconfigure_for_tf
 from src.processor import process_pipeline, TF_CONFIG, PROCESSED_PATH, save_feature_scaler, load_feature_scaler
-from src.engine_hmm import fit_hmm, save_model as save_hmm, load_model as load_hmm, get_model_path as hmm_model_path
+from src.engine_hmm import fit_hmm, save_model as save_hmm, load_model as load_hmm, get_model_path as hmm_model_path, STATE_NAMES
 from src.engine_xgb import (
     prepare_features, train_xgb, get_predictions,
     export_onnx, save_xgb, load_xgb, ONNX_PATH, FEATURE_COLS,
-    train_xgb_ensemble, get_predictions_ensemble,
+    train_xgb_ensemble,
     save_xgb_ensemble, load_xgb_ensemble, export_onnx_ensemble, ENSEMBLE_PKL_PATH,
     get_ensemble_path, TF_TRAIN_RATIO, compute_regime_stats,
+    train_regime_models, get_regime_predictions,
+    save_regime_models, load_regime_models, TB_CONFIG,
+    regime_first_probabilities,
 )
 from src.optimizer import (
     run_optimization, get_best_params, _score_result as _calc_score,
     extract_consensus_params, run_wfa as optimizer_run_wfa,
     WFO_PARAMS, WFO_PARAMS_FAST,
+    run_optimization_stage1,
+    CPCV_N_BLOCKS, CPCV_K_TEST, _N_PATHS,
+    resolve_n_states as _optimizer_resolve_n_states,
 )
 from src.backtester import vectorized_backtest, format_payout
+from src.regime_diagnostics import write_regime_diagnostics
 from src.visualizer import generate_full_report
 from src.risk_manager import AdaptiveRiskManager
 
@@ -44,6 +51,49 @@ logger = setup_logger("main")
 def _resolve_balance(args) -> float:
     """--balance takes precedence over --min_cap."""
     return args.balance if args.balance is not None else args.min_cap
+
+
+def resolve_n_states(tf: str, params: dict) -> int:
+    """Return the canonical n_states for *tf* in both optimize and train paths.
+
+    The canonical regime contract mandates exactly 3 states for ALL timeframes:
+    TREND (0), MEAN_REVERSION (1), VOLATILITY_SHOCK (2).
+    Passing any other value raises immediately so mis-configured runs fail fast.
+    """
+    requested = int(params.get("n_states", 3))
+    if requested != 3:
+        raise ValueError(
+            f"n_states must be 3 for all TFs (canonical regime contract). "
+            f"Received {requested} for {tf}. "
+            f"Supported states: TREND(0), MEAN_REVERSION(1), VOLATILITY_SHOCK(2)."
+        )
+    return 3
+
+
+def _extract_cpcv_metrics(cpcv_json: dict) -> dict:
+    """Extract key CPCV metrics from unified schema or legacy flat payload."""
+    agg = cpcv_json.get("cpcv_aggregate_stats") if isinstance(cpcv_json, dict) else None
+    if isinstance(agg, dict):
+        return {
+            "score": float(agg.get("cpcv_score", cpcv_json.get("final_score_and_penalties", {}).get("final_score", 0.0))),
+            "n_valid_paths": int(agg.get("n_valid_paths", 0)),
+            "median_sharpe": float(agg.get("median_sharpe", 0.0)),
+            "median_trades": int(agg.get("median_trades", 0)),
+            "median_win_rate": float(agg.get("median_win_rate", 0.0)),
+            "median_drawdown": float(agg.get("median_drawdown", 0.0)),
+            "median_return": float(agg.get("median_return", 0.0)),
+            "std_sharpe": float(agg.get("std_sharpe", 0.0)),
+        }
+    return {
+        "score": float(cpcv_json.get("cpcv_score", 0.0)),
+        "n_valid_paths": int(cpcv_json.get("n_valid_paths", 0)),
+        "median_sharpe": float(cpcv_json.get("median_sharpe", 0.0)),
+        "median_trades": int(cpcv_json.get("median_trades", 0)),
+        "median_win_rate": float(cpcv_json.get("median_win_rate", 0.0)),
+        "median_drawdown": float(cpcv_json.get("median_drawdown", 0.0)),
+        "median_return": float(cpcv_json.get("median_return", 0.0)),
+        "std_sharpe": float(cpcv_json.get("std_sharpe", 0.0)),
+    }
 
 
 _M5_EXPIRY_HOURS   = 120   # 5 days
@@ -99,7 +149,11 @@ def _check_m5_readiness(tf: str, broker: str = "headway_cent") -> bool:
 
 
 def _train_for_tf(tf: str, balance: float, broker: str, params: dict):
-    """Shared train logic for a single timeframe. Returns (result, model_hmm, states, X, metrics)."""
+    """Shared train logic for a single timeframe. Returns (result, model_hmm, states, X, metrics).
+
+    Uses regime-specific XGBoost models (TREND + SHOCK, no MR trading).
+    The `tf` kwarg is now correctly forwarded to fit_hmm for TF-aware HMM config.
+    """
     df = process_pipeline(
         obs_cov=params.get("obs_cov"),
         trans_cov=params.get("trans_cov"),
@@ -109,16 +163,22 @@ def _train_for_tf(tf: str, balance: float, broker: str, params: dict):
         broker=broker,
     )
     model_hmm, states, state_map = fit_hmm(
-        df, n_states=params.get("n_states", TF_CONFIG[tf].get("n_states_default", 3))
+        df, n_states=resolve_n_states(tf, params), tf=tf   # fix: tf= was missing before
+    )
+    write_regime_diagnostics(
+        tf=tf,
+        states=states,
+        returns=df["log_return"].values[: len(states)],
+        state_labels=STATE_NAMES,
+        output_dir="reports",
     )
     X, y, df_aligned, feature_scaler = prepare_features(df, states, tf=tf)
     save_feature_scaler(feature_scaler, tf=tf, broker=broker)
-    models_ensemble, thresholds, metrics = train_xgb_ensemble(
-        X, y,
-        train_ratio=1.0,  # full-data training — WFO validation happened in optimize step
+
+    xgb_kwargs = dict(
         max_depth=params.get("max_depth", 4),
-        learning_rate=params.get("learning_rate", 0.1),
-        n_estimators=params.get("n_estimators", 200),
+        learning_rate=params.get("learning_rate", 0.05),
+        n_estimators=params.get("n_estimators", 500),
         subsample=params.get("subsample", 0.8),
         colsample_bytree=params.get("colsample_bytree", 0.8),
         min_child_weight=params.get("min_child_weight", 5),
@@ -127,15 +187,39 @@ def _train_for_tf(tf: str, balance: float, broker: str, params: dict):
         reg_lambda=params.get("reg_lambda", 1.0),
         scale_pos_weight=params.get("scale_pos_weight", 1.0),
     )
-    _, probabilities = get_predictions_ensemble(models_ensemble, thresholds, X)
+
     states_aligned = states[df.index.isin(df_aligned.index)]
+
+    # ── Regime-specific training ───────────────────────────────────────────
+    regime_result = train_regime_models(X, y, states_aligned, tf=tf, **xgb_kwargs)
+    save_regime_models(regime_result, tf=tf, broker=broker)
+
+    probabilities = get_regime_predictions(
+        X, states_aligned,
+        regime_result["trend_model"], regime_result["shock_model"],
+    )
+
+    metrics = {
+        "trend_n":       regime_result["trend_n"],
+        "shock_n":       regime_result["shock_n"],
+        "trend_metrics": regime_result["trend_metrics"],
+        "shock_metrics": regime_result["shock_metrics"],
+    }
+
+    # Legacy ensemble also saved for backward-compat exports (ONNX, MT5 sync)
+    models_ensemble, thresholds, ens_metrics = train_xgb_ensemble(
+        X, y, train_ratio=1.0, **xgb_kwargs
+    )
+    metrics.update(ens_metrics)
     metrics["regime_stats"] = compute_regime_stats(models_ensemble, thresholds, X, states_aligned)
+
     result = vectorized_backtest(
         df_aligned, probabilities, states_aligned,
-        split_idx=None,   # full-data model — no IS/OOS split; CPCV scores used for validation
+        split_idx=None,   # full-data model — CPCV scores used for validation
         account_size=balance,
         broker=broker,
         tf=tf,
+        hmm_transmat=model_hmm.transmat_,
     )
     return result, model_hmm, state_map, models_ensemble, thresholds, metrics, df_aligned, states_aligned, X, probabilities
 
@@ -182,12 +266,11 @@ def _check_model_staleness(tf: str, broker: str, args) -> None:
 
 
 def cmd_wfa(args):
-    """Walk-Forward Analysis: re-fit HMM+XGBoost on each rolling IS window.
+    """Walk-Forward Analysis using CPCV.
 
-    Uses the best Optuna params from the study DB to run the same rolling
-    IS/OOS evaluation that scored those params during optimization.  Prints
-    per-window OOS diagnostics and the Walk-Forward Efficiency (WFE) ratio.
-    WFE target: > 0.50 (OOS performance is at least 50% of IS performance).
+    Uses the best Optuna params from the study DB to evaluate all
+    C(N,K) combinatorial train/test paths (CPCV).  Prints per-path OOS
+    diagnostics and path-score statistics.
     """
     import pandas as pd
     from src.notifier import send_telegram_msg
@@ -206,38 +289,36 @@ def cmd_wfa(args):
     df = pd.read_parquet(processed_path)
     print(f"\n=== Walk-Forward Analysis [{tf} / {broker}] (mode: {wfo_mode}) ===")
     print(f"  Dataset: {len(df)} bars  ({df.index[0].date()} – {df.index[-1].date()})")
-    print("  Running rolling IS/OOS windows with best Optuna params...\n")
+    print(f"  Running CPCV ({CPCV_N_BLOCKS} blocks, C({CPCV_N_BLOCKS},{CPCV_K_TEST})={_N_PATHS} paths) with best Optuna params...\n")
 
     wfa = optimizer_run_wfa(
         df=df, tf=tf, broker=broker,
         account_size=balance, wfo_mode=wfo_mode,
     )
 
-    n_win     = wfa["n_windows"]
+    n_paths   = wfa["n_windows"]
     n_valid   = wfa["n_valid_windows"]
-    wfe       = wfa["wfe_ratio"]
     scores    = wfa["window_scores"]
-    verdict   = "ROBUST" if wfe >= 0.50 else "FRAGILE — re-optimise recommended"
+    verdict   = "ROBUST" if n_valid >= n_paths // 2 else "FRAGILE — re-optimise recommended"
 
-    print(f"  Total windows     : {n_win}")
-    print(f"  Valid windows     : {n_valid}  (OOS trades above hard floor, DD < 20%)")
+    print(f"  Total CPCV paths  : {n_paths}")
+    print(f"  Valid paths       : {n_valid}  (OOS trades above hard floor, DD < 20%)")
     print(f"  Median OOS score  : {float(__import__('numpy').median(scores)) if scores else 0.0:+.3f}")
     print(f"  Std OOS Sharpe    : {wfa['std_sharpe']:.3f}")
     print(f"  Median OOS trades : {wfa['median_trades']}")
-    print(f"  WFE ratio         : {wfe:.3f}  [{verdict}]")
-    print(f"  WFO score         : {wfa['wfo_score']:+.3f}")
+    print(f"  Verdict           : {verdict}")
+    print(f"  CPCV score        : {wfa['wfo_score']:+.3f}")
 
     if scores:
-        print("\n  Per-window scores:")
+        print("\n  Per-path scores:")
         for i, s in enumerate(scores):
             bar = "#" * max(0, int((s + 1) * 5))
-            print(f"    Window {i+1:>2}: {s:+.3f}  {bar}")
+            print(f"    Path  {i+1:>2}: {s:+.3f}  {bar}")
 
     send_telegram_msg(
         f"<b>Walk-Forward Analysis [{tf}]</b>\n"
-        f"Valid windows: <b>{n_valid}/{n_win}</b>  |  WFE: <b>{wfe:.2f}</b>\n"
-        f"WFO score: <b>{wfa['wfo_score']:+.3f}</b>  "
-        + ("Robust" if wfe >= 0.50 else "Fragile — re-optimise")
+        f"Valid paths: <b>{n_valid}/{n_paths}</b>  |  CPCV score: <b>{wfa['wfo_score']:+.3f}</b>\n"
+        + ("Robust" if n_valid >= n_paths // 2 else "Fragile — re-optimise")
     )
 
 
@@ -248,6 +329,15 @@ def cmd_process(args):
             logger.error("Unknown timeframe '%s'. Valid: %s", tf, list(TF_CONFIG))
             continue
         reconfigure_for_tf(tf)
+
+        # Auto-sync raw CSV from MT5 before processing (same as cmd_optimize does).
+        # Silently skipped when MT5 is unavailable.
+        try:
+            from src.mt5_sync import ensure_data_updated
+            ensure_data_updated(tf=tf, symbol="XAUUSD")
+        except Exception as _sync_exc:
+            logger.warning("Auto-sync skipped (%s). Continuing with existing data.", _sync_exc)
+
         try:
             df = process_pipeline(save=True, tf=tf, save_models=True, broker=args.broker)
             logger.info(
@@ -264,12 +354,23 @@ def cmd_optimize(args):
     broker   = args.broker
     tfs      = [t.strip().upper() for t in args.tf.split(",")]
     wfo_mode = "fast" if getattr(args, "fast_wfo", False) else "standard"
+    stage    = getattr(args, "stage", None)   # None | "xgb" | "trading"
 
     for tf in tfs:
         reconfigure_for_tf(tf)
+
+        # ── Auto-sync raw CSV from MT5 before reading parquet ────────────────
+        # If the terminal is running, appends any missing bars to the raw CSV.
+        # Silently skipped when MT5 is unavailable (e.g. running headless).
+        try:
+            from src.mt5_sync import ensure_data_updated
+            ensure_data_updated(tf=tf, symbol="XAUUSD")
+        except Exception as _sync_exc:
+            logger.warning("Auto-sync skipped (%s). Continuing with existing data.", _sync_exc)
+
         logger.info(
-            "Optimizing [%s] broker=%s balance=$%.0f trials=%d wfo_mode=%s",
-            tf, broker, balance, args.trials, wfo_mode,
+            "Optimizing [%s] broker=%s balance=$%.0f trials=%d wfo_mode=%s stage=%s",
+            tf, broker, balance, args.trials, wfo_mode, stage or "joint",
         )
 
         # Pre-load parquet once — make_objective only calls kalman_smooth per trial
@@ -282,6 +383,21 @@ def cmd_optimize(args):
             sys.exit(1)
         df = pd.read_parquet(processed_path)
 
+        if stage is not None:
+            print(
+                f"\n[DEPRECATED] --stage {stage!r} is ignored. "
+                "Running unified single-stage pipeline optimization.\n"
+            )
+        # Unified single-stage CPCV pipeline for all TFs
+        if getattr(args, "reset_study", False):
+            from src.optimizer import get_optuna_storage_url, get_optuna_study_name
+            import os, pathlib
+            _db_path = pathlib.Path(get_optuna_storage_url(broker).replace("sqlite:///", ""))
+            if _db_path.exists():
+                logger.info("--reset_study: deleting %s", _db_path)
+                os.remove(_db_path)
+            else:
+                logger.info("--reset_study: no existing db at %s, skipping delete", _db_path)
         study = run_optimization(
             df=df,
             tf=tf,
@@ -298,6 +414,16 @@ def cmd_optimize(args):
         print("Best Params:")
         for k, v in study.best_params.items():
             print(f"  {k}: {v}")
+
+        from src.optimizer import get_optuna_storage_url, get_optuna_study_name
+        _db_url    = get_optuna_storage_url(broker)
+        _study_nm  = get_optuna_study_name(tf, broker)
+        print("\nOptuna live dashboard")
+        print(f"  Storage : {_db_url}")
+        print(f"  Study   : {_study_nm}")
+        print("  Run in another terminal:")
+        print(f"    optuna-dashboard {_db_url} --host 127.0.0.1 --port 8080")
+        print("  Then open: http://localhost:8080/")
 
         if tf == "M5":
             meta_path = _m5_meta_path(broker)
@@ -352,11 +478,11 @@ def cmd_train(args):
     arm = AdaptiveRiskManager(balance, broker=broker)
     cpcv_score = None
     try:
-        from src.optimizer import get_best_params as _gbp
-        _study = __import__("optuna").load_study(
-            study_name=None,
-            storage=f"sqlite:///models/study_{broker}.db",
-        )
+        import optuna as _optuna
+        from src.optimizer import get_optuna_storage_url, get_optuna_study_name
+        _storage   = get_optuna_storage_url(broker)
+        _study_nm  = get_optuna_study_name(tf, broker)
+        _study     = _optuna.load_study(study_name=_study_nm, storage=_storage)
         cpcv_score = _study.best_value
     except Exception:
         pass
@@ -506,7 +632,7 @@ def cmd_export(args):
 def cmd_sync_validate(args):
     """Download recent MT5 bars then run the model validation gatekeeper."""
     from src.mt5_sync import sync_mt5_data
-    from src.validator import run_validation
+    from src.validator import run_validation, validate_strategy
 
     balance = _resolve_balance(args)
     tf      = args.tf.upper()
@@ -528,6 +654,12 @@ def cmd_sync_validate(args):
     except Exception as exc:
         logger.error("Validation error: %s", exc)
         sys.exit(1)
+
+    # ── Deployment gate (Phase F) ─────────────────────────────────────────
+    gate = validate_strategy(result, tf=tf)
+    gate_status = gate["status"]
+    gate_reason = gate["reason"]
+    gate_details = gate["details"]
 
     print(f"\n=== Validation Result [{tf}] ===")
     _fdd     = result.get("max_dd", 0.0)
@@ -553,6 +685,21 @@ def cmd_sync_validate(args):
     print(f"  Sharpe: {result['sharpe']:.3f} | Trades: {result['n_trades']} | WR: {result['win_rate']*100:.1f}%")
     print(f"  Status: {result['status'].upper()}")
     print(f"  {result['message']}")
+
+    # Gate result
+    if gate_status == "fail":
+        print(f"\n[DEPLOYMENT GATE] FAIL — reason: {gate_reason}")
+        print(f"  Details: {gate_details}")
+        print(
+            "\nABORTING: Deployment gate failed. "
+            "Retune with --mode optimize then --mode train before going live."
+        )
+        sys.exit(1)
+    if gate_status == "warn":
+        print(f"\n[DEPLOYMENT GATE] WARN — {gate_reason}  |  details: {gate_details}")
+        print("  WARNING: Borderline performance — consider re-optimising before live trading.")
+    else:
+        print(f"\n[DEPLOYMENT GATE] PASS — all checks OK  |  details: {gate_details}")
 
     if result["status"] == "fail":
         print(
@@ -636,12 +783,15 @@ def cmd_report(args):
         if _hmm_path is None:
             raise FileNotFoundError
         model_hmm = load_hmm(_hmm_path)
-        from src.engine_hmm import predict_states, STATE_NAMES_3, STATE_NAMES_2, STATE_NAMES_4
+        from src.engine_hmm import predict_states
+        if int(getattr(model_hmm, "n_components", 0)) != 3:
+            raise ValueError(
+                f"Non-canonical HMM artifact for {tf}/{broker}: n_components={getattr(model_hmm, 'n_components', None)}"
+            )
         states = predict_states(model_hmm, df)
-        n = model_hmm.n_components
-        state_names = {2: STATE_NAMES_2, 3: STATE_NAMES_3, 4: STATE_NAMES_4}.get(n, STATE_NAMES_3)
+        state_names = STATE_NAMES
     except Exception:
-        model_hmm, states, state_names = fit_hmm(df, n_states=params.get("n_states", 3))
+        model_hmm, states, state_names = fit_hmm(df, n_states=resolve_n_states(tf, params))
 
     # Load the saved feature scaler so the report uses identical scaling to training
     try:
@@ -651,16 +801,28 @@ def cmd_report(args):
 
     X, y, df_aligned, _ = prepare_features(df, states, feature_scaler=_feat_scaler, tf=tf)
 
+    states_aligned = states[df.index.isin(df_aligned.index)]
+
+    trend_model, shock_model = load_regime_models(tf=tf, broker=broker)
+
     _xgb_path = get_ensemble_path(tf, broker)
     if not _xgb_path.exists():
         _xgb_path = ENSEMBLE_PKL_PATH
-    try:
-        models_xgb, thresholds_xgb, metrics = load_xgb_ensemble(_xgb_path)
-        # If the saved ensemble was trained with different features (e.g. before DXY
-        # was added), retrain in-memory so the report stays consistent with the data.
-        if metrics.get("feature_cols") != list(X.columns):
-            raise ValueError("Feature mismatch — retraining for report.")
-    except (FileNotFoundError, ValueError):
+
+    models_xgb = None
+    thresholds_xgb = None
+    metrics = {}
+    if _xgb_path.exists():
+        try:
+            models_xgb, thresholds_xgb, metrics = load_xgb_ensemble(_xgb_path)
+            if metrics.get("feature_cols") and metrics.get("feature_cols") != list(X.columns):
+                logger.warning("Feature mismatch in saved ensemble for %s/%s; ignoring ensemble artifact.", tf, broker)
+                models_xgb, thresholds_xgb, metrics = None, None, {}
+        except Exception as _e:
+            logger.warning("Could not load ensemble artifact for %s/%s: %s", tf, broker, _e)
+            models_xgb, thresholds_xgb, metrics = None, None, {}
+
+    if trend_model is None and shock_model is None and (models_xgb is None or thresholds_xgb is None):
         models_xgb, thresholds_xgb, metrics = train_xgb_ensemble(
             X, y,
             max_depth=params.get("max_depth", 4),
@@ -673,30 +835,76 @@ def cmd_report(args):
             reg_alpha=params.get("reg_alpha", 0.1),
         )
 
-    _, probabilities = get_predictions_ensemble(models_xgb, thresholds_xgb, X)
-    states_aligned = states[df.index.isin(df_aligned.index)]
+    probabilities, prob_source = regime_first_probabilities(
+        X=X,
+        states=states_aligned,
+        tf=tf,
+        broker=broker,
+        trend_model=trend_model,
+        shock_model=shock_model,
+        ensemble_models=models_xgb,
+        ensemble_thresholds=thresholds_xgb,
+        fallback_prob=0.50,
+    )
+    logger.info("Probability source for %s/%s: %s", tf, broker, prob_source)
 
     # Ensure regime_stats are present (may be absent in pre-Z-Score saved models)
-    if not metrics.get("regime_stats"):
+    if models_xgb is not None and thresholds_xgb is not None and not metrics.get("regime_stats"):
         _rs_split = metrics.get("split_idx") or int(len(X) * 0.8)
         _X_is     = X.iloc[:_rs_split]
         _hs_is    = states_aligned[:len(_X_is)]
         metrics["regime_stats"] = compute_regime_stats(models_xgb, thresholds_xgb, _X_is, _hs_is)
 
-    # split_idx in saved metrics may come from a different TF's training run
-    # (e.g. M15 split_idx ~186k used in an H1 report with only ~58k bars).
-    # Recompute from current data when the stored value doesn't fit.
+    # split_idx=None means the model was trained with train_ratio=1.0 (full-data /
+    # CPCV mode).  In that case keep split_idx=None so the report backtest is
+    # also full-period — matching the training output exactly.
+    # Only fall back to 80/20 when a stored split_idx exists but doesn't fit the
+    # current data (e.g. loaded from a model trained on a different TF).
     split_idx = metrics.get("split_idx")
-    if split_idx is None or not (0 < split_idx < len(X)):
+    if split_idx is not None and not (0 < split_idx < len(X)):
         split_idx = int(len(X) * 0.8)
 
     result = vectorized_backtest(
         df_aligned, probabilities, states_aligned,
         split_idx=split_idx, account_size=balance, broker=broker, tf=tf,
-        regime_stats=metrics.get("regime_stats"),
-        evaluator_config=({"Z_CUTOFF_BULL": params["z_cutoff_bull"], "Z_CUTOFF_BEAR": -params["z_cutoff_bull"]}
-                          if params.get("z_cutoff_bull") else None),
+        hmm_transmat=model_hmm.transmat_,  # use real persistence values, consistent with optimizer CPCV
     )
+
+    # ── Inject CPCV OOS stats from last --mode optimize run if available ─────
+    _cpcv_json = Path(f"reports/cpcv_{tf.lower()}_{broker}.json")
+    if not _cpcv_json.exists():
+        # Try to backfill from the existing Optuna study DB
+        try:
+            from src.optimizer import save_best_trial_cpcv
+            save_best_trial_cpcv(broker=broker, tf=tf, balance=balance)
+        except Exception as _be:
+            logger.warning("Could not backfill CPCV JSON from study: %s", _be)
+    if _cpcv_json.exists():
+        try:
+            _cpcv = json.loads(_cpcv_json.read_text())
+            _metrics = _extract_cpcv_metrics(_cpcv)
+            _agg = _cpcv.get("cpcv_aggregate_stats") if isinstance(_cpcv, dict) else None
+            _paths = _cpcv.get("per_path_fold_stats") if isinstance(_cpcv, dict) else None
+
+            result["cpcv_score"] = _metrics["score"]
+            result["cpcv_n_valid_paths"] = _metrics["n_valid_paths"]
+            result["oos_sharpe_ratio"] = _metrics["median_sharpe"]
+            result["oos_n_trades"] = _metrics["median_trades"]
+            result["oos_win_rate"] = _metrics["median_win_rate"]
+            result["oos_max_drawdown"] = _metrics["median_drawdown"]
+            result["oos_floating_max_drawdown"] = _metrics["median_drawdown"]
+            result["oos_total_return"] = _metrics["median_return"]
+            result["cpcv_std_sharpe"] = _metrics["std_sharpe"]
+            if isinstance(_agg, dict):
+                result["cpcv_path_scores"] = (_paths or {}).get("path_scores", [])
+            else:
+                result["cpcv_path_scores"] = _cpcv.get("path_scores", [])
+            logger.info(
+                "Loaded CPCV OOS stats from %s — median_sharpe=%.3f  median_trades=%d",
+                _cpcv_json, result["oos_sharpe_ratio"], result["oos_n_trades"],
+            )
+        except Exception as _e:
+            logger.warning("Could not load CPCV JSON (%s): %s", _cpcv_json, _e)
 
     arm = AdaptiveRiskManager(balance, broker=broker)
     limits = arm.get_trade_limits()
@@ -819,95 +1027,6 @@ def cmd_listen(args):
 
 
 
-def cmd_train_tcn(args):
-    """Train the TCN signal confidence scorer (replaces LSTM ensemble).
-
-    The TCN learns from 100-bar sequences to predict whether the next bar's
-    direction will match the current HMM regime.  At inference time the output
-    (a confidence multiplier in [0.7, 1.3]) scales the Z-Score cutoff:
-
-        effective_z = base_z × multiplier
-        multiplier < 1.0 → relaxed entry (strong, clear regime)
-        multiplier > 1.0 → tightened entry (noisy / uncertain regime)
-
-    Full training:
-        python main.py --mode train_tcn --tf H1 --broker headway_cent --epochs 100
-
-    Fine-tune on last 2 years:
-        python main.py --mode train_tcn --tf H1 --broker headway_cent \\
-            --epochs 20 --fine_tune --recent_years 2
-    """
-    from src.engine_tcn import SignalConfidenceTCN, get_tcn_dir
-    from src.processor import load_data_with_hmm_labels
-
-    tf           = args.tf.upper()
-    broker       = args.broker
-    epochs       = getattr(args, "epochs", 100)
-    seq_len      = getattr(args, "seq_len", 100)
-    temperature  = getattr(args, "temperature", 1.5)
-    fine_tune    = getattr(args, "fine_tune", False)
-    recent_years = getattr(args, "recent_years", 2)
-    reconfigure_for_tf(tf)
-
-    try:
-        df = load_data_with_hmm_labels(tf, broker)
-    except FileNotFoundError as exc:
-        print(f"\nERROR: {exc}\n")
-        sys.exit(1)
-
-    n_states = int(df["hmm_state"].nunique())
-    save_dir  = get_tcn_dir(tf, broker)
-
-    # TF-specific sequence lengths — CLI --seq_len overrides only if explicitly
-    # different from the default (100).  TF defaults give the best context window.
-    TF_SEQ_LENGTHS = {"H1": 50, "M15": 80, "M5": 100}
-    default_seq_len = TF_SEQ_LENGTHS.get(tf, 100)
-    seq_len = default_seq_len if seq_len == 100 else seq_len
-    if seq_len != default_seq_len:
-        logger.info("Using CLI --seq_len=%d (TF default was %d)", seq_len, default_seq_len)
-    else:
-        logger.info("Using TF-default seq_len=%d for %s", seq_len, tf)
-
-    tcn = SignalConfidenceTCN(
-        seq_len=seq_len,
-        n_states=n_states,
-        temperature=temperature,
-    )
-
-    if fine_tune:
-        import os
-        if not os.path.exists(os.path.join(save_dir, "tcn_confidence_model.keras")):
-            print("\nERROR: No existing TCN model to fine-tune. "
-                  "Run without --fine_tune first.\n")
-            sys.exit(1)
-        tcn.load(save_dir)
-        logger.info("Fine-tuning TCN [%s/%s] on last %d years…", tf, broker, recent_years)
-        tcn.fine_tune(
-            df, df["hmm_state"], df["log_return"],
-            epochs=epochs, recent_years=recent_years,
-        )
-    else:
-        logger.info("Training TCN [%s/%s] — %d bars  n_states=%d  T=%.1f",
-                    tf, broker, len(df), n_states, temperature)
-        tcn.train(df, df["hmm_state"], df["log_return"], epochs=epochs)
-
-    tcn.save(save_dir)
-
-    # Quick inference test on last bar
-    recent_seq = df.iloc[-(tcn.seq_len + 10):]
-    multiplier = tcn.predict_confidence(recent_seq)
-    if multiplier is not None:
-        logger.info(
-            "Quick test — last bar confidence multiplier: %.3f "
-            "(Z-cutoff %.0f%% of base)",
-            multiplier, multiplier * 100,
-        )
-
-    print(f"\n  TCN confidence model saved: {save_dir}")
-    print(f"  Run --mode demo/live to use dynamic Z-Score adjustment.\n")
-
-
-
 def cmd_sensitivity(args):
     """Z-Score sensitivity analysis on already-trained models.
 
@@ -944,11 +1063,15 @@ def cmd_sensitivity(args):
         if _hmm_path is None:
             raise FileNotFoundError
         model_hmm = load_hmm(_hmm_path)
+        if int(getattr(model_hmm, "n_components", 0)) != 3:
+            raise ValueError(
+                f"Non-canonical HMM artifact for {tf}/{broker}: n_components={getattr(model_hmm, 'n_components', None)}"
+            )
         from src.engine_hmm import predict_states
         states = predict_states(model_hmm, df)
     except Exception:
         logger.warning("No saved HMM found for %s/%s — fitting fresh.", tf, broker)
-        model_hmm, states, _ = fit_hmm(df, n_states=params.get("n_states", 3))
+        model_hmm, states, _ = fit_hmm(df, n_states=resolve_n_states(tf, params))
 
     try:
         _feat_scaler = load_feature_scaler(tf=tf, broker=broker)
@@ -957,21 +1080,43 @@ def cmd_sensitivity(args):
 
     X, y, df_aligned, _ = prepare_features(df, states, feature_scaler=_feat_scaler, tf=tf)
 
+    states_aligned = states[df.index.isin(df_aligned.index)]
+    trend_model, shock_model = load_regime_models(tf=tf, broker=broker)
+
     _xgb_path = get_ensemble_path(tf, broker)
     if not _xgb_path.exists():
         _xgb_path = ENSEMBLE_PKL_PATH
-    try:
-        models_xgb, thresholds_xgb, metrics = load_xgb_ensemble(_xgb_path)
-        if metrics.get("feature_cols") != list(X.columns):
-            raise ValueError("Feature mismatch")
-    except (FileNotFoundError, ValueError):
-        logger.warning("No saved ensemble found for %s/%s — can't run sensitivity.", tf, broker)
+    models_xgb = None
+    thresholds_xgb = None
+    metrics = {}
+    if _xgb_path.exists():
+        try:
+            models_xgb, thresholds_xgb, metrics = load_xgb_ensemble(_xgb_path)
+            if metrics.get("feature_cols") and metrics.get("feature_cols") != list(X.columns):
+                logger.warning("Feature mismatch in saved ensemble for %s/%s; ignoring ensemble artifact.", tf, broker)
+                models_xgb, thresholds_xgb, metrics = None, None, {}
+        except Exception as _e:
+            logger.warning("Could not load ensemble artifact for %s/%s: %s", tf, broker, _e)
+            models_xgb, thresholds_xgb, metrics = None, None, {}
+
+    if trend_model is None and shock_model is None and (models_xgb is None or thresholds_xgb is None):
+        logger.warning("No saved regime models or ensemble found for %s/%s — can't run sensitivity.", tf, broker)
         return
 
-    _, probabilities = get_predictions_ensemble(models_xgb, thresholds_xgb, X)
-    states_aligned = states[df.index.isin(df_aligned.index)]
+    probabilities, prob_source = regime_first_probabilities(
+        X=X,
+        states=states_aligned,
+        tf=tf,
+        broker=broker,
+        trend_model=trend_model,
+        shock_model=shock_model,
+        ensemble_models=models_xgb,
+        ensemble_thresholds=thresholds_xgb,
+        fallback_prob=0.50,
+    )
+    logger.info("Probability source for %s/%s: %s", tf, broker, prob_source)
 
-    if not metrics.get("regime_stats"):
+    if models_xgb is not None and thresholds_xgb is not None and not metrics.get("regime_stats"):
         _rs_split = metrics.get("split_idx") or int(len(X) * 0.8)
         metrics["regime_stats"] = compute_regime_stats(
             models_xgb, thresholds_xgb,
@@ -990,8 +1135,219 @@ def cmd_sensitivity(args):
         probabilities=probabilities,
         states_aligned=states_aligned,
         split_idx=split_idx,
-        regime_stats=metrics["regime_stats"],
+        regime_stats=metrics.get("regime_stats", {}),
     )
+
+
+def cmd_montecarlo(args):
+    """Monte Carlo stress-test for an already-trained model.
+
+    Two tests are run in sequence:
+
+    1. **Trade reshuffling** — the chronological PnL sequence from a baseline
+       backtest is randomly permuted 10,000 times to reveal the worst-case
+       sequence-of-returns risk (95th-pctl MaxDD and Risk of Ruin).
+
+    2. **Price perturbation** — the OHLC prices are perturbed with tiny
+       multiplicative noise (std 0.0002 ≈ 2 pips) and the full bar-loop is
+       re-run 100 times to confirm the strategy survives execution slippage.
+
+    Usage::
+
+        python main.py --mode montecarlo --tf M15 --broker headway_cent --balance 15
+    """
+    import numpy as np
+    from src.monte_carlo import run_trade_reshuffle
+    from src.backtester import vectorized_backtest
+
+    balance = _resolve_balance(args)
+    broker  = args.broker
+    tf      = args.tf.upper()
+    reconfigure_for_tf(tf)
+
+    logger.info("Starting Monte Carlo Stress Test [%s / %s] balance=$%.0f",
+                tf, broker, balance)
+
+    # ── Load models (mirrors cmd_report loading logic) ────────────────────────
+    try:
+        params = get_best_params(balance=balance, broker=broker, tf=tf)
+    except Exception:
+        params = {}
+
+    df = process_pipeline(
+        obs_cov=params.get("obs_cov"), trans_cov=params.get("trans_cov"),
+        save=False, tf=tf,
+    )
+
+    _hmm_path = hmm_model_path(tf, broker)
+    try:
+        model_hmm = load_hmm(_hmm_path)
+        if int(getattr(model_hmm, "n_components", 0)) != 3:
+            raise ValueError(
+                f"Non-canonical HMM artifact for {tf}/{broker}: n_components={getattr(model_hmm, 'n_components', None)}"
+            )
+        from src.engine_hmm import predict_states
+        states = predict_states(model_hmm, df)
+    except Exception:
+        model_hmm, states, _ = fit_hmm(df, n_states=resolve_n_states(tf, params))
+
+    try:
+        _feat_scaler = load_feature_scaler(tf=tf, broker=broker)
+    except FileNotFoundError:
+        _feat_scaler = None
+
+    X, y, df_aligned, _ = prepare_features(df, states, feature_scaler=_feat_scaler, tf=tf)
+    states_aligned = states[df.index.isin(df_aligned.index)]
+    trend_model, shock_model = load_regime_models(tf=tf, broker=broker)
+
+    _xgb_path = get_ensemble_path(tf, broker)
+    if not _xgb_path.exists():
+        _xgb_path = ENSEMBLE_PKL_PATH
+    models_xgb = None
+    thresholds_xgb = None
+    metrics = {}
+    if _xgb_path.exists():
+        try:
+            models_xgb, thresholds_xgb, metrics = load_xgb_ensemble(_xgb_path)
+            if metrics.get("feature_cols") and metrics.get("feature_cols") != list(X.columns):
+                logger.warning("Feature mismatch in saved ensemble for %s/%s; ignoring ensemble artifact.", tf, broker)
+                models_xgb, thresholds_xgb, metrics = None, None, {}
+        except Exception as _e:
+            logger.warning("Could not load ensemble artifact for %s/%s: %s", tf, broker, _e)
+            models_xgb, thresholds_xgb, metrics = None, None, {}
+
+    if trend_model is None and shock_model is None and (models_xgb is None or thresholds_xgb is None):
+        models_xgb, thresholds_xgb, metrics = train_xgb_ensemble(
+            X, y,
+            max_depth=params.get("max_depth", 4),
+            learning_rate=params.get("learning_rate", 0.1),
+            n_estimators=params.get("n_estimators", 200),
+            subsample=params.get("subsample", 0.8),
+            colsample_bytree=params.get("colsample_bytree", 0.8),
+            min_child_weight=params.get("min_child_weight", 5),
+            gamma=params.get("gamma", 1.0),
+            reg_alpha=params.get("reg_alpha", 0.1),
+        )
+
+    probabilities, prob_source = regime_first_probabilities(
+        X=X,
+        states=states_aligned,
+        tf=tf,
+        broker=broker,
+        trend_model=trend_model,
+        shock_model=shock_model,
+        ensemble_models=models_xgb,
+        ensemble_thresholds=thresholds_xgb,
+        fallback_prob=0.50,
+    )
+    logger.info("Probability source for %s/%s: %s", tf, broker, prob_source)
+
+    split_idx        = metrics.get("split_idx")
+    if split_idx is not None and not (0 < split_idx < len(X)):
+        split_idx = int(len(X) * 0.8)
+
+    # ── 1. Baseline chronological backtest → raw trades ───────────────────────
+    logger.info("Running baseline chronological backtest...")
+    baseline = vectorized_backtest(
+        df_aligned, probabilities, states_aligned,
+        split_idx=split_idx, account_size=balance, broker=broker, tf=tf,
+        hmm_transmat=model_hmm.transmat_,
+        return_trades=True,
+    )
+    baseline_ret = baseline["returns"] if "returns" in baseline else np.array([])
+    # strategy_returns lives under 'returns' or can be recomputed from equity
+    # Use the direct array stored in the result dict
+    _strat_ret = baseline.get("returns",
+                    np.diff(np.log(baseline["equity_values"]),
+                            prepend=np.log(balance)))
+    _active    = _strat_ret[_strat_ret != 0]
+    _ann_factor = {"H1": np.sqrt(252 * 24), "M15": np.sqrt(252 * 96),
+                   "M5":  np.sqrt(252 * 288)}.get(tf, np.sqrt(252 * 24))
+    baseline_sharpe = (
+        _ann_factor * np.mean(_active) / np.std(_active)
+        if len(_active) > 2 and np.std(_active) > 0 else 0.0
+    )
+
+    trades_df = baseline.get("trades_df")
+    if trades_df is None or len(trades_df) == 0:
+        logger.warning("No trades in baseline backtest — Monte Carlo results will be trivial.")
+        trades_list = []
+    else:
+        trades_list = trades_df[["pnl"]].rename(columns={"pnl": "pnl"}).to_dict("records")
+
+    # ── 2. Trade reshuffling (sequence-of-returns risk) ────────────────────────
+    logger.info("Executing Sequence of Returns Reshuffling (10,000 iterations)...")
+    mc_results = run_trade_reshuffle(trades_list, initial_balance=balance)
+
+    # ── 3. Price perturbation (execution / wick risk) ─────────────────────────
+    logger.info("Executing Price Perturbation Simulation (100 iterations at noise_std=0.0002)...")
+    noise_sharpes = []
+    for _ in range(100):
+        _res = vectorized_backtest(
+            df_aligned, probabilities, states_aligned,
+            split_idx=split_idx, account_size=balance, broker=broker, tf=tf,
+            hmm_transmat=model_hmm.transmat_,
+            return_trades=False,
+            noise_std=0.0002,
+        )
+        _nr = _res.get("returns",
+                np.diff(np.log(_res["equity_values"]), prepend=np.log(balance)))
+        _nv = _nr[_nr != 0]
+        if len(_nv) > 2 and np.std(_nv) > 0:
+            noise_sharpes.append(_ann_factor * np.mean(_nv) / np.std(_nv))
+
+    if noise_sharpes:
+        median_noise_sharpe = float(np.median(noise_sharpes))
+        worst_noise_sharpe  = float(np.min(noise_sharpes))
+    else:
+        median_noise_sharpe = worst_noise_sharpe = 0.0
+
+    # ── Summary ───────────────────────────────────────────────────────────────
+    logger.info("=== Monte Carlo Stress Test Complete ===")
+    logger.info("Baseline Sharpe:      %.3f", baseline_sharpe)
+    logger.info("Median Noise Sharpe:  %.3f", median_noise_sharpe)
+    logger.info("Worst Noise Sharpe:   %.3f", worst_noise_sharpe)
+    logger.info("Risk of 50%% Ruin:     %.2f%%", mc_results.get("risk_of_ruin_pct", 0.0))
+    logger.info("95th Pctl MaxDD:      %.1f%%", mc_results.get("95th_percentile_dd", 0.0) * 100)
+
+    print(f"\n=== Monte Carlo Stress Test [{tf} / {broker}] ===")
+    print(f"  Baseline Sharpe:      {baseline_sharpe:.3f}")
+    print(f"  Median Noise Sharpe:  {median_noise_sharpe:.3f}")
+    print(f"  Worst  Noise Sharpe:  {worst_noise_sharpe:.3f}")
+    ror = mc_results.get('risk_of_ruin_pct', 0.0)
+    dd95 = mc_results.get('95th_percentile_dd', 0.0) * 100
+    print(f"  Risk of 50% Ruin:     {ror:.2f}%")
+    print(f"  95th Pctl MaxDD:      {dd95:.1f}%")
+    n_trades = len(trades_list)
+    print(f"  Trades in baseline:   {n_trades}")
+    if n_trades == 0:
+        print("  [!] WARNING: No trades — model may need retraining or thresholds are too strict.")
+    if ror > 5.0:
+        print("  [!] WARNING: Risk of Ruin >5% — consider tightening position sizing.")
+    if dd95 > 30.0:
+        print("  [!] WARNING: 95th-pctl MaxDD >30% — sequence risk is elevated.")
+
+
+def _validate_h1_args(args) -> None:
+    """Fail-fast validation for H1 gate/floor CLI overrides.
+
+    Called before mode dispatch so invalid ranges produce a clear error rather
+    than a cryptic crash inside the optimizer or signal engine.
+    """
+    checks = [
+        ("h1_entry_prob",         0.50, 0.90,  "[0.50, 0.90]"),
+        ("h1_min_median_sharpe",  -1.0, 2.0,   "[-1.0, 2.0]"),
+        ("h1_min_median_pf",       0.5, 3.0,   "[0.5, 3.0]"),
+        ("h1_max_trades_per_100",  0.5, 20.0,  "[0.5, 20.0]"),
+    ]
+    for attr, lo, hi, rng in checks:
+        val = getattr(args, attr, None)
+        if val is not None and not (lo <= val <= hi):
+            print(
+                f"\nERROR: --{attr} {val} is out of valid range {rng}.\n"
+                f"Fix: pass a value within {rng} or omit the flag to use the default.\n"
+            )
+            sys.exit(1)
 
 
 def main():
@@ -999,8 +1355,9 @@ def main():
     parser.add_argument(
         "--mode",
         choices=["process", "optimize", "train", "compare", "export", "report",
-                 "sync_validate", "demo", "live", "audit", "guardian", "listen",
-                 "consolidate", "wfa", "sensitivity", "train_tcn", "extract_consensus"],
+                 "sync_validate", "sync_validation", "demo", "live", "audit", "guardian", "listen",
+                 "consolidate", "wfa", "sensitivity", "extract_consensus",
+                 "montecarlo"],
         required=True,
     )
     parser.add_argument("--trials",   type=int,   default=250)
@@ -1031,25 +1388,48 @@ def main():
                         help="WFA IS window in calendar days (default: H1=365, M15=180, M5=90).")
     parser.add_argument("--test_days",  type=int, default=None,
                         help="WFA OOS step size in calendar days (default: H1=90, M15=60, M5=30).")
-    parser.add_argument("--epochs",     type=int, default=100,
-                        help="TCN training epochs for --mode train_tcn (default 100).")
-    parser.add_argument("--seq_len", type=int, default=100,
-                        help="TCN sequence length in bars (default 100).")
-    parser.add_argument("--temperature", type=float, default=1.5,
-                        help="Temperature for TCN probability calibration (default 1.5). "
-                             ">1.0 softens; 1.0 = raw output; <1.0 sharpens.")
-    parser.add_argument("--fine_tune", action="store_true",
-                        help="Fine-tune an existing TCN on recent data instead of full retraining.")
-    parser.add_argument("--recent_years", type=int, default=2,
-                        help="Years of recent data used for --fine_tune (default 2).")
     parser.add_argument("--fast_wfo", action="store_true",
                         help="Use faster WFO window sizes for --mode optimize and --mode wfa.")
     parser.add_argument("--top_n", type=int, default=10,
                         help="Top-N trials to aggregate for --mode extract_consensus (default 10).")
     parser.add_argument("--min_wfe", type=float, default=0.0,
                         help="Minimum WFE ratio filter for --mode extract_consensus (default 0).")
+    parser.add_argument(
+        "--stage", type=str, default=None, choices=["xgb", "trading"],
+        help=(
+            "[DEPRECATED] --stage is deprecated and ignored. "
+            "Unified single-stage CPCV optimization is always used. "
+            "Accepted for backward compatibility only."
+        ),
+    )
+    # ── H1 profitability safeguards (override optimizer defaults) ─────────────
+    parser.add_argument(
+        "--h1_entry_prob", type=float, default=None,
+        help="H1 XGBoost entry probability gate override [0.50, 0.90] (default 0.575). "
+             "Passed as fixed override to live/demo; also primes the search range start for optimize.",
+    )
+    parser.add_argument(
+        "--h1_min_median_sharpe", type=float, default=None,
+        help="H1 minimum acceptable median CPCV Sharpe floor. Trials below are penalized. "
+             "Default 0.10. Valid range [-1.0, 2.0].",
+    )
+    parser.add_argument(
+        "--h1_min_median_pf", type=float, default=None,
+        help="H1 minimum acceptable median profit factor. Default 1.02. Valid range [0.5, 3.0].",
+    )
+    parser.add_argument(
+        "--h1_max_trades_per_100", type=float, default=None,
+        help="H1 maximum trades per 100 bars before turnover penalty fires. "
+             "Default 4.0. Valid range [0.5, 20.0].",
+    )
+    parser.add_argument(
+        "--reset_study", action="store_true", default=False,
+        help="Delete the Optuna study DB for the given broker before optimizing. "
+             "Required when the search space or feature set has changed.",
+    )
 
     args = parser.parse_args()
+    _validate_h1_args(args)
     {
         "process":       cmd_process,
         "optimize":      cmd_optimize,
@@ -1057,7 +1437,8 @@ def main():
         "compare":       cmd_compare,
         "export":        cmd_export,
         "report":        cmd_report,
-        "sync_validate": cmd_sync_validate,
+        "sync_validate":  cmd_sync_validate,
+        "sync_validation": cmd_sync_validate,
         "demo":          cmd_demo,
         "live":          cmd_live,
         "audit":         cmd_audit,
@@ -1066,8 +1447,8 @@ def main():
         "consolidate":   cmd_consolidate,
         "wfa":           cmd_wfa,
         "sensitivity":   cmd_sensitivity,
-        "train_tcn":     cmd_train_tcn,
         "extract_consensus": cmd_extract_consensus,
+        "montecarlo":    cmd_montecarlo,
     }[args.mode](args)
 
 
